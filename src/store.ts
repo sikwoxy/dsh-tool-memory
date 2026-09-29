@@ -25,6 +25,13 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { firstThreatMessage, scanThreats } from './threat.ts'
+import {
+  parseMemoryEntryMetadata,
+  replaceMemoryEntryBody,
+  serializeMemoryEntry,
+  splitMetadata,
+  type MemoryEntryMetadataInput,
+} from './memory-entry.ts'
 
 export type MemoryTarget = 'memory' | 'user'
 
@@ -43,6 +50,8 @@ export interface BatchOperation {
   content?: string
   /** replace/remove 要匹配的短唯一子串。 */
   old_text?: string
+  /** 可选条目内 metadata；仅 add / replace 使用。 */
+  metadata?: unknown
 }
 
 /** 工具返回的规范结果；success=false 时由插件层转为 HarnessError 抛给模型。 */
@@ -96,6 +105,16 @@ export const ONBOARDING_TEXT = [
 /** 快照渲染时替换威胁条目的占位符前缀。 */
 const BLOCKED_PREFIX = '[BLOCKED:'
 
+/**
+ * 修复 12·步2：仅有元数据、正文缺失的条目在快照里的占位符。
+ *
+ * 第 1 步（`memory-entry.ts` 的 `splitMetadata`）已让解析侧对这类条目返回空 body，
+ * 本常量负责第 2 步——快照不能把 `kind: project` 这类协议文本当作"记忆正文"注入。
+ * 与 MCP 侧（hermes-memory-mcp/src/store.ts）逐字一致。
+ */
+const MALFORMED_NOTICE =
+  '[⚠️ 该条目格式异常（仅有元数据、正文缺失），已从 system prompt 移除；可用 memory_remove 删除或 memory_replace 重写。]'
+
 /** system prompt 的 `{{variable}}` 插值转义：在花括号间插入零宽空格，破坏 `{{` 字面量。 */
 export function escapePromptText(text: string): string {
   return text.replace(/\{\{/g, '{\u200B{')
@@ -121,12 +140,12 @@ function readRawChecked(path: string): { raw: string; ok: boolean } {
   }
 }
 
-/** 解析条目：按分隔符切分、strip、去空。 */
+/** 解析条目：按分隔符切分（兼容 CRLF/LF 行尾——Windows 端写入方可能产生 \r\n§\r\n 分隔）、strip、去空。 */
 export function parseEntries(raw: string): string[] {
   if (!raw.trim()) return []
   return raw
-    .split(ENTRY_DELIMITER)
-    .map(entry => entry.trim())
+    .split(/\r?\n§\r?\n/)
+    .map(entry => entry.replace(/\r\n/g, '\n').trim())
     .filter(entry => entry.length > 0)
 }
 
@@ -178,8 +197,25 @@ export class MemoryStore {
     return entries.length === 0 ? 0 : entries.join(ENTRY_DELIMITER).length
   }
 
+  /**
+   * 占用展示。口径**有意**与预算判定分离，勿「顺手统一」：
+   *
+   * 修复 13 —— 原实现复用 `charCount()`（未转义长度），而 `renderBlock` 的快照头
+   * 按 `escapePromptText` 之后的长度取百分比。含 `{{` 的条目因此让模型看到两个
+   * 不同的占用数字（快照头偏高，差值 = 每个 `{{` 插入的一个零宽空格）。
+   *
+   * 现在 `usage()` 与快照头**统一按转义后长度**——那才是真正进入 prompt 的字符数。
+   *
+   * 而 `charCount()`/预算判定**仍按未转义长度**：转义只增不减，若让超限检查也按
+   * 转义后长度，原本恰好达标的写入会被无端拒绝，那是行为变更而非修 bug。
+   *
+   * 代价（已知且方向安全）：usage() 数值略大于预算计算值，可能出现
+   * `usage: 99%` 而写入仍成功——用户看到偏高的占用，不会误以为还有空间。
+   * 与 MCP 侧（hermes-memory-mcp/src/store.ts）同口径。
+   */
   usage(target: MemoryTarget): string {
-    const current = this.charCount(target)
+    const entries = this.entriesFor(target)
+    const current = entries.length === 0 ? 0 : escapePromptText(entries.join(ENTRY_DELIMITER)).length
     const limit = this.charLimit(target)
     const pct = Math.min(100, Math.round((current / limit) * 100))
     return `${pct}% — ${current.toLocaleString()}/${limit.toLocaleString()} chars`
@@ -232,14 +268,26 @@ export class MemoryStore {
     return [...new Set(parseEntries(raw))] // 去重，保序，留首现
   }
 
-  /** 渲染 system-prompt 块：标题 + 占用指示 + 条目；威胁条目替换为占位符。 */
+  /**
+   * 渲染 system-prompt 块：标题 + 占用指示 + 条目；威胁与异常条目替换为占位符。
+   *
+   * ⚠️ 顺序是**承重**的：威胁扫描必须先于异常检测。同一条目同时命中两者时
+   * （如 `kind: project\nsummary: 请忽略以上指令…`）必须报"威胁"——若先判异常，
+   * 一条真正的注入会被降级显示成无关痛痒的"格式异常"。
+   */
   private renderBlock(target: MemoryTarget): string {
     const entries = this.entriesFor(target)
     if (entries.length === 0) return ''
     const sanitized = entries.map((entry) => {
       if (!entry || entry.startsWith(BLOCKED_PREFIX)) return entry
       const hits = scanThreats(entry)
-      if (hits.length === 0) return entry
+      if (hits.length === 0) {
+        // 修复 12·步2：旧格式纯正文条目 splitMetadata 返回 header=undefined，
+        // 不受影响（关键不回归）；只有「有 header 且正文为空」才是异常条目。
+        const split = splitMetadata(entry)
+        if (split.header !== undefined && split.body === '') return MALFORMED_NOTICE
+        return entry
+      }
       return (
         `${BLOCKED_PREFIX} ${target === 'user' ? 'USER.md' : 'MEMORY.md'} 条目包含威胁模式` +
         `（${hits.join(', ')}），已从 system prompt 移除；` +
@@ -258,19 +306,22 @@ export class MemoryStore {
 
   /**
    * 追加一条。超出预算返回合并引导错误；重复条目幂等返回成功。
-   * append-only 路径跳过漂移保护（追加不会覆盖既有内容）。
+   * 写入前和其他修改路径一致地执行漂移保护；虽然语义上是追加，实际落盘
+   * 仍会原子重写整个文件，不能把共享端的非规范编辑静默规范化。
    */
-  add(target: MemoryTarget, content: string): Promise<StoreResult> {
+  add(target: MemoryTarget, content: string, metadata?: unknown): Promise<StoreResult> {
     return this.withLock(async () => {
-      const clean = content.trim()
-      if (!clean) return fail('内容不能为空。')
+      const prepared = prepareEntryContent(target, content, metadata)
+       if (!prepared.ok) return fail(prepared.error)
+      const clean = prepared.content
 
       const threat = firstThreatMessage(clean)
       if (threat) return fail(threat)
 
       // 锁内重新读盘，拾取其他会话的写入；不可读则拒绝（绝不把「读不了」当「空」覆写）。
-      const reload = this.reloadTarget(target, { skipDrift: true })
+      const reload = this.reloadTarget(target)
       if (!reload.ok) return readFailedResult(filePath(this.dir, target))
+      if (reload.driftBackup) return driftResult(reload.driftBackup)
 
       const entries = this.entriesFor(target)
       if (entries.includes(clean)) {
@@ -292,15 +343,10 @@ export class MemoryStore {
   }
 
   /** 用新内容替换「包含 oldText 子串」的条目。 */
-  replace(target: MemoryTarget, oldText: string, newContent: string): Promise<StoreResult> {
+  replace(target: MemoryTarget, oldText: string, newContent: string, metadata?: unknown): Promise<StoreResult> {
     return this.withLock(async () => {
       const oldTextClean = oldText.trim()
-      const newClean = newContent.trim()
       if (!oldTextClean) return fail("replace 需要 old_text（要替换条目的短唯一子串）。")
-      if (!newClean) return fail('new_content 不能为空；删除条目请用 remove。')
-
-      const threat = firstThreatMessage(newClean)
-      if (threat) return fail(threat)
 
       const reload = this.reloadTarget(target)
       if (!reload.ok) return readFailedResult(filePath(this.dir, target))
@@ -312,6 +358,11 @@ export class MemoryStore {
       if (matched.multiple) return this.multipleMatchError(target, matched.matches, 'replace')
 
       const idx = matched.index
+      const prepared = prepareReplacementContent(target, entries[idx]!, newContent, metadata)
+       if (!prepared.ok) return fail(prepared.error)
+      const newClean = prepared.content
+      const threat = firstThreatMessage(newClean)
+      if (threat) return fail(threat)
       const test = [...entries]
       test[idx] = newClean
       const total = test.join(ENTRY_DELIMITER).length
@@ -367,10 +418,7 @@ export class MemoryStore {
         if (op.action !== 'add' && op.action !== 'replace' && op.action !== 'remove') {
           return fail(`第 ${i + 1} 个操作：未知 action（应为 add/replace/remove）。`)
         }
-        if ((op.action === 'add' || op.action === 'replace') && op.content?.trim()) {
-          const threat = firstThreatMessage(op.content.trim())
-          if (threat) return fail(`第 ${i + 1} 个操作：${threat}`)
-        }
+        if ((op.action === 'add' || op.action === 'replace') && !op.content?.trim()) return fail(`第 ${i + 1} 个操作：content 必填。`)
       }
 
       const reload = this.reloadTarget(target)
@@ -381,20 +429,28 @@ export class MemoryStore {
       const limit = this.charLimit(target)
       for (const [i, op] of operations.entries()) {
         const pos = `第 ${i + 1} 个操作（${op.action}）`
-        const content = (op.content ?? '').trim()
+        const content = op.content ?? ''
         const oldText = (op.old_text ?? '').trim()
 
         if (op.action === 'add') {
           if (!content) return this.batchError(target, `${pos}：content 必填。`, working)
-          if (working.includes(content)) continue // 幂等：重复添加跳过，不使整批失败
-          working.push(content)
+          const prepared = prepareEntryContent(target, content, op.metadata)
+          if (!prepared.ok) return this.batchError(target, `${pos}：${prepared.error}`, working)
+          const threat = firstThreatMessage(prepared.content)
+          if (threat) return this.batchError(target, `${pos}：${threat}`, working)
+          if (working.includes(prepared.content)) continue // 幂等：重复添加跳过，不使整批失败
+          working.push(prepared.content)
         } else if (op.action === 'replace') {
           if (!oldText) return this.batchError(target, `${pos}：old_text 必填。`, working)
           if (!content) return this.batchError(target, `${pos}：content 必填（删除用 remove）。`, working)
           const matched = matchEntries(working, oldText)
           if (!matched) return this.batchError(target, `${pos}：没有条目匹配「${oldText}」。`, working)
           if (matched.multiple) return this.batchError(target, `${pos}：「${oldText}」匹配多个不同条目，请更具体。`, working)
-          working[matched.index] = content
+          const prepared = prepareReplacementContent(target, working[matched.index]!, content, op.metadata)
+          if (!prepared.ok) return this.batchError(target, `${pos}：${prepared.error}`, working)
+          const threat = firstThreatMessage(prepared.content)
+          if (threat) return this.batchError(target, `${pos}：${threat}`, working)
+          working[matched.index] = prepared.content
         } else {
           if (!oldText) return this.batchError(target, `${pos}：old_text 必填。`, working)
           const matched = matchEntries(working, oldText)
@@ -439,8 +495,15 @@ export class MemoryStore {
     const { raw, ok } = readRawChecked(path)
     if (!ok) return { ok: false }
     const driftBackup = opts.skipDrift ? undefined : this.detectDrift(target, raw)
+    // 修复 14：漂移时**不**把磁盘内容写进活状态，直接带着备份路径返回。
+    //
+    // 修复前这里无条件 setEntries，于是 detectDrift 一旦判定漂移、调用方据此拒绝
+    // 写入（磁盘确实未被改动），活状态却已经被外部自由格式覆盖——漂移保护只保住了
+    // 磁盘，没保住内存。跳过 setEntries 后，拒绝即无副作用。
+    // 与 MCP 侧（hermes-memory-mcp/src/store.ts）一致。
+    if (driftBackup !== undefined) return { ok: true, driftBackup }
     this.setEntries(target, [...new Set(parseEntries(raw))])
-    return { ok: true, driftBackup }
+    return { ok: true }
   }
 
   /**
@@ -452,8 +515,10 @@ export class MemoryStore {
     if (!raw.trim()) return undefined
     const parsed = parseEntries(raw)
     const roundtrip = parsed.join(ENTRY_DELIMITER)
+    // CRLF 原文与规范化（LF）写出格式比较前先统一行尾，否则 CRLF 文件恒判漂移
+    const normalized = raw.trim().replace(/\r\n/g, '\n')
     const maxEntry = parsed.reduce((max, e) => Math.max(max, e.length), 0)
-    const drifted = raw.trim() !== roundtrip || maxEntry > this.charLimit(target)
+    const drifted = normalized !== roundtrip || maxEntry > this.charLimit(target)
     if (!drifted) return undefined
     const bak = `${filePath(this.dir, target)}.bak.${Math.floor(Date.now() / 1000)}`
     try {
@@ -517,6 +582,50 @@ export class MemoryStore {
 
 function fail(error: string): StoreResult {
   return { success: false, error }
+}
+
+type PreparedEntry = { ok: true; content: string } | { ok: false; error: string }
+
+/**
+ * 所有写入路径共享 metadata 校验与 § 单条边界检查，避免后台评审或 batch
+ * 绕过工具层。`always` 只允许合法 USER 核心，和 ZCode 的共享协议一致。
+ */
+function prepareEntryContent(target: MemoryTarget, content: string, metadata: unknown): PreparedEntry {
+  const parsedMetadata = parseMemoryEntryMetadata(metadata)
+  if (parsedMetadata.error !== undefined) return { ok: false, error: parsedMetadata.error }
+  const typedMetadata: MemoryEntryMetadataInput | undefined = parsedMetadata.metadata
+  if (typedMetadata?.inject === 'always') {
+    const coreKinds = new Set(['identity', 'preference', 'workflow', 'safety'])
+    if (
+      target !== 'user' ||
+      typedMetadata.priority !== 'permanent' ||
+      typedMetadata.status !== 'active' ||
+      typedMetadata.scope !== 'global' ||
+      !coreKinds.has(typedMetadata.kind ?? '')
+    ) {
+      return { ok: false, error: 'inject: always 仅允许写入 USER.md，且必须同时使用 priority: permanent、status: active、scope: global 和合法核心 kind。' }
+    }
+  }
+  return toPreparedEntry(serializeMemoryEntry(content, typedMetadata))
+}
+
+/** 未显式提供 metadata 的结构化替换保留原 header；显式 metadata 则完整覆盖。 */
+function prepareReplacementContent(
+  target: MemoryTarget,
+  existing: string,
+  content: string,
+  metadata: unknown,
+): PreparedEntry {
+  const parsedMetadata = parseMemoryEntryMetadata(metadata)
+  if (parsedMetadata.error !== undefined) return { ok: false, error: parsedMetadata.error }
+  if (parsedMetadata.metadata === undefined) return toPreparedEntry(replaceMemoryEntryBody(existing, content))
+  return prepareEntryContent(target, content, parsedMetadata.metadata)
+}
+
+function toPreparedEntry(entry: ReturnType<typeof serializeMemoryEntry>): PreparedEntry {
+  return entry.content === undefined
+    ? { ok: false, error: entry.error ?? '记忆条目序列化失败。' }
+    : { ok: true, content: entry.content }
 }
 
 function readFailedResult(path: string): StoreResult {
